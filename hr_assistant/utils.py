@@ -2,7 +2,7 @@
 from .config import Config
 from openai import OpenAI
 
-client = OpenAI(base_url=Config.AI_API_URL, api_key=Config.AI_API_KEY)
+client = OpenAI(base_url=Config.AI_API_URL, api_key=Config.OPENAI_KEY)
 
 
 class LLMHelper:
@@ -12,6 +12,35 @@ class LLMHelper:
         return client.chat.completions.create(
             model=Config.LLM_MODEL, messages=messages, stream=True
         )
+
+    @staticmethod
+    async def get_db_stats(context):
+        response = client.chat.completions.create(
+            model=Config.LLM_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"""
+                    Il tuo compito è descrivere in italiano,
+                    in modo sintetico e comprensibile,
+                    le statistiche del database dei curriculum.
+
+                    Indica:
+                    - Il nome della collezione.
+                    - Il numero totale di frammenti indicizzati.
+                    - Il numero di curriculum elaborati.
+
+                    Non inventare dati e non effettuare calcoli
+                    che non siano supportati dalle informazioni.
+
+                    Ecco le statistiche:
+                    {context}
+                    """
+                }
+            ]
+        )
+
+        return response.choices[0].message.content
 
     @staticmethod
     def create_prompt(context, question):

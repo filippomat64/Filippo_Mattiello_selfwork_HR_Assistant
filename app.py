@@ -8,16 +8,72 @@ from hr_assistant.config import Config
 from hr_assistant.utils import LLMHelper
 
 
-# Process documents
-documents, metadatas, ids = DocumentProcessor.process_documents()
-
-# Initialize database and add documents
+# Inizializziamo il database
 db = Database()
-db.add_documents(documents, metadatas, ids)
+
+# Sincronizziamo automaticamente i curriculum all'avvio
+added, updated, removed = DocumentProcessor.process_documents(db)
+
+print(
+    f"Document sync complete: {added} added, "
+    f"{updated} updated, {removed} removed",
+    flush=True
+)
 
 
+# PULSANTE: STATISTICHE DATABASE
+@cl.action_callback("db_stats")
+async def on_db_stats(action: cl.Action):
+
+    db_info = db.get_stats()
+
+    response = await LLMHelper.get_db_stats(db_info)
+
+    await cl.Message(content=response).send()
+
+
+# PULSANTE: REINDEX DATABASE
+@cl.action_callback("db_reindex")
+async def on_db_reindex(action: cl.Action):
+
+    added, updated, removed = DocumentProcessor.process_documents(db)
+
+    message = (
+        f"DB reindicizzato con successo!\n\n"
+        f"Curriculum aggiunti: {added}\n"
+        f"Curriculum aggiornati: {updated}\n"
+        f"Curriculum eliminati: {removed}"
+    )
+
+    await cl.Message(content=message).send()
+
+
+# AVVIO CHAT
 @cl.on_chat_start
-def start():
+async def start():
+
+    # Creiamo i due pulsanti
+    actions = [
+        cl.Action(
+            name="db_stats",
+            icon="mouse-pointer-click",
+            payload={"value": "db_stats"},
+            label="Statistiche Database",
+        ),
+        cl.Action(
+            name="db_reindex",
+            icon="mouse-pointer-click",
+            payload={"value": "db_reindex"},
+            label="Reindex Database",
+        )
+    ]
+
+    await cl.Message(
+        content="Informazioni del sistema:",
+        actions=actions
+    ).send()
+
+    # Inizializziamo la conversazione
     cl.user_session.set(
         "messages",
         [
@@ -34,6 +90,7 @@ def start():
     )
 
 
+# GESTIONE DOMANDE UTENTE
 @cl.on_message
 async def handle_message(message: cl.Message):
 
@@ -41,9 +98,17 @@ async def handle_message(message: cl.Message):
         print("DEBUG 1: domanda ricevuta", flush=True)
 
         user_question = message.content
+
         results = db.query(user_question)
 
         print("DEBUG 2: ricerca ChromaDB completata", flush=True)
+
+        # Controlliamo se il database ha trovato risultati
+        if not results["documents"] or not results["documents"][0]:
+            await cl.Message(
+                content="Non ho trovato curriculum pertinenti alla tua richiesta."
+            ).send()
+            return
 
         filename = results["metadatas"][0][0]["source"]
 
@@ -91,5 +156,7 @@ async def handle_message(message: cl.Message):
 
     except Exception as e:
         error_message = f"An error occurred: {str(e)}"
+
         await cl.Message(content=error_message).send()
+
         print("ERRORE:", error_message, flush=True)
