@@ -2,97 +2,13 @@
 import os
 import uuid
 import hashlib
+from datetime import datetime
+
 from .config import Config
-
-
-# Scegliamo quale tecnica di chunking utilizzare
-CHUNKING_METHOD = "headings"
+from .semantic_chunking import SemanticChunking
 
 
 class DocumentProcessor:
-
-    @staticmethod
-    def process_documents(db):
-        documents = []
-        metadatas = []
-        ids = []
-
-        # Recuperiamo i metadati dei curriculum già presenti nel database
-        existing_data = db.collection.get(include=["metadatas"])
-
-        existing_files = {}
-
-        for metadata in existing_data["metadatas"]:
-            source = metadata.get("source")
-            file_hash = metadata.get("file_hash")
-
-            if source:
-                existing_files[source] = file_hash
-
-        # Elenco dei curriculum presenti nella cartella
-        incoming_files = {}
-
-        for filename in os.listdir(Config.DOCUMENTS_DIR):
-            if filename.endswith(".txt"):
-
-                file_path = os.path.join(Config.DOCUMENTS_DIR, filename)
-
-                with open(file_path, "r", encoding="utf-8") as file:
-                    text = file.read()
-
-                file_hash = hashlib.md5(
-                    text.encode("utf-8")
-                ).hexdigest()
-
-                incoming_files[filename] = file_hash
-
-                # Tecnica 1: divisione tramite titoli
-                if CHUNKING_METHOD == "headings":
-                    chunks = text.split("### ")
-
-                # Tecnica 2: divisione tramite paragrafi
-                elif CHUNKING_METHOD == "paragraphs":
-                    chunks = text.split("\n\n")
-
-                # Tecnica 3: divisione ogni 500 caratteri
-                elif CHUNKING_METHOD == "fixed":
-                    chunks = [
-                        text[i:i + 500]
-                        for i in range(0, len(text), 500)
-                    ]
-
-                else:
-                    chunks = [text]
-
-                for chunk in chunks:
-                    if chunk.strip():
-                        documents.append(chunk.strip())
-                        metadatas.append({
-                            "source": filename,
-                            "file_hash": file_hash
-                        })
-                        ids.append(str(uuid.uuid4()))
-
-        # Individuiamo i curriculum aggiunti, modificati ed eliminati
-        added_files = set(incoming_files.keys()) - set(existing_files.keys())
-
-        removed_files = set(existing_files.keys()) - set(incoming_files.keys())
-
-        updated_files = {
-            filename
-            for filename in set(incoming_files.keys()) & set(existing_files.keys())
-            if incoming_files[filename] != existing_files[filename]
-        }
-
-        # Eseguiamo la sincronizzazione usando il metodo già presente nel Database
-        db.add_documents(documents, metadatas, ids)
-
-        # Restituiamo il numero delle operazioni effettuate
-        return (
-            len(added_files),
-            len(updated_files),
-            len(removed_files)
-        )
 
     @staticmethod
     def read_first_lines(file_path, n_lines=100):
@@ -101,3 +17,107 @@ class DocumentProcessor:
                 line.strip()
                 for line, _ in zip(file, range(n_lines))
             ]
+
+    @staticmethod
+    def get_file_hash(file_path):
+        hash_md5 = hashlib.md5()
+
+        with open(file_path, "rb") as file:
+            for chunk in iter(lambda: file.read(4096), b""):
+                hash_md5.update(chunk)
+
+        return hash_md5.hexdigest()
+
+    @staticmethod
+    def get_document_metadata(file_path):
+        return {
+            "hash": DocumentProcessor.get_file_hash(file_path),
+            "last_modified": os.path.getmtime(file_path),
+            "source": os.path.basename(file_path)
+        }
+
+    @staticmethod
+    def process_single_document(file_path, embedding_function):
+        documents = []
+        metadatas = []
+        ids = []
+
+        with open(file_path, "r", encoding="utf-8") as file:
+            text = file.read()
+
+        semantic_chunking = SemanticChunking(
+            breakpoint_percentile=70,
+            buffer_size=1,
+            embedding_function=embedding_function
+        )
+
+        chunks = semantic_chunking.chunk_text(text)
+        file_metadata = DocumentProcessor.get_document_metadata(file_path)
+
+        for chunk in chunks:
+            if chunk.strip():
+                documents.append(chunk.strip())
+                metadatas.append(file_metadata)
+                ids.append(str(uuid.uuid4()))
+
+        return documents, metadatas, ids
+
+    @staticmethod
+    def process_documents(db):
+
+        current_files = {
+            filename: DocumentProcessor.get_document_metadata(
+                os.path.join(Config.DOCUMENTS_DIR, filename)
+            )
+            for filename in os.listdir(Config.DOCUMENTS_DIR)
+            if filename.endswith(".txt")
+        }
+
+        existing_files = db.get_tracked_files()
+
+        files_to_add = (
+            set(current_files) - set(existing_files)
+        )
+
+        files_to_remove = (
+            set(existing_files) - set(current_files)
+        )
+
+        files_to_update = {
+            filename
+            for filename in set(current_files) & set(existing_files)
+            if current_files[filename]["hash"] != existing_files[filename]["hash"]
+        }
+
+        for action, files in [
+            ("add", files_to_add),
+            ("update", files_to_update)
+        ]:
+            for filename in files:
+
+                file_path = os.path.join(
+                    Config.DOCUMENTS_DIR,
+                    filename
+                )
+
+                documents, metadatas, ids = (
+                    DocumentProcessor.process_single_document(
+                        file_path,
+                        db.embedding_function
+                    )
+                )
+
+                if action == "update":
+                    db.remove_document_by_source(filename)
+
+                if documents:
+                    db.add_documents(documents, metadatas, ids)
+
+        for filename in files_to_remove:
+            db.remove_document_by_source(filename)
+
+        return (
+            len(files_to_add),
+            len(files_to_update),
+            len(files_to_remove)
+        )

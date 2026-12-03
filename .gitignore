@@ -18,4 +18,6 @@ data/
 .vscode/
 
 # File generati da Chainlit
-.chainlit/
+.chainlit/modelli/
+
+modelli/
