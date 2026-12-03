@@ -20,10 +20,25 @@ class SemanticChunking:
         self.breakpoint_percentile = breakpoint_percentile
         self.buffer_size = buffer_size
 
+
+    def _split_into_sentences(self, text):
+
+        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+
+        if len(sentences) == 1 and len(text) > 100:
+            sentences = re.split(r"(?<=[.!?;:])\s+|\n+", text)
+
+            if len(sentences) == 1:
+                sentences = text.split(",")
+
+        return [
+            s.strip() for s in sentences if s.strip()
+        ]    
+
     def _process_sentences(self, text):
 
         # Dividiamo il testo in frasi
-        raw_sentences = re.split(r"(?<=[.?!])\s+", text)
+        raw_sentences = self._split_into_sentences(text)
 
         sentences = [
             {"sentence": sentence.strip(), "index": i}

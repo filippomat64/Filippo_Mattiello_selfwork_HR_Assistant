@@ -1,5 +1,5 @@
-
 import os
+import shutil
 import chainlit as cl
 
 from hr_assistant.document_processor import DocumentProcessor
@@ -7,156 +7,113 @@ from hr_assistant.database import Database
 from hr_assistant.config import Config
 from hr_assistant.utils import LLMHelper
 
-
-# Inizializziamo il database
+os.makedirs(Config.DOCUMENTS_DIR, exist_ok=True)
 db = Database()
-
-# Sincronizziamo automaticamente i curriculum all'avvio
 added, updated, removed = DocumentProcessor.process_documents(db)
+print(f'Document sync complete: {added} added, {updated} updated, {removed} removed', flush=True)
 
-print(
-    f"Document sync complete: {added} added, "
-    f"{updated} updated, {removed} removed",
-    flush=True
-)
+SYSTEM_PROMPT = '''Sei un assistente specializzato nel mondo HR.
+Individua il candidato più adatto alla richiesta usando soltanto il curriculum fornito.
+Non inventare cognomi, recapiti o competenze. Indica i dati mancanti come non disponibili.
+Un numero di telefono incompleto non è utilizzabile.'''
 
 
-# PULSANTE: STATISTICHE DATABASE
-@cl.action_callback("db_stats")
+@cl.set_starters
+async def set_starters():
+    return [cl.Starter(label='Ricerca candidato',
+                       message='Cercami un candidato con le competenze di un saldatore')]
+
+
+@cl.action_callback('db_stats')
 async def on_db_stats(action: cl.Action):
-
-    db_info = db.get_stats()
-
-    response = await LLMHelper.get_db_stats(db_info)
-
-    await cl.Message(content=response).send()
+    await cl.Message(content=db.get_stats()).send()
 
 
-# PULSANTE: REINDEX DATABASE
-@cl.action_callback("db_reindex")
+@cl.action_callback('db_reindex')
 async def on_db_reindex(action: cl.Action):
-
     added, updated, removed = DocumentProcessor.process_documents(db)
-
-    message = (
-        f"DB reindicizzato con successo!\n\n"
-        f"Curriculum aggiunti: {added}\n"
-        f"Curriculum aggiornati: {updated}\n"
-        f"Curriculum eliminati: {removed}"
-    )
-
-    await cl.Message(content=message).send()
+    await cl.Message(content=(f'Curriculum aggiunti: {added}\n'
+                              f'Curriculum aggiornati: {updated}\n'
+                              f'Curriculum eliminati: {removed}')).send()
 
 
-# AVVIO CHAT
+@cl.action_callback('db_remove')
+async def on_db_remove(action: cl.Action):
+    db.delete_collection()
+    await cl.Message(content='Database svuotato. I file originali sono conservati. Usa Reindex Database per indicizzarli nuovamente.').send()
+
+
 @cl.on_chat_start
 async def start():
-
-    # Creiamo i due pulsanti
     actions = [
-        cl.Action(
-            name="db_stats",
-            icon="mouse-pointer-click",
-            payload={"value": "db_stats"},
-            label="Statistiche Database",
-        ),
-        cl.Action(
-            name="db_reindex",
-            icon="mouse-pointer-click",
-            payload={"value": "db_reindex"},
-            label="Reindex Database",
-        )
+        cl.Action(name='db_stats', icon='mouse-pointer-click', payload={'value': 'db_stats'}, label='Statistiche Database'),
+        cl.Action(name='db_reindex', icon='mouse-pointer-click', payload={'value': 'db_reindex'}, label='Reindex Database'),
+        cl.Action(name='db_remove', icon='mouse-pointer-click', payload={'value': 'db_remove'}, label='Svuota completamente il Database'),
     ]
-
-    await cl.Message(
-        content="Informazioni del sistema:",
-        actions=actions
-    ).send()
-
-    # Inizializziamo la conversazione
-    cl.user_session.set(
-        "messages",
-        [
-            {
-                "role": "system",
-                "content": """
-                    Sei un assistente specializzato nel mondo HR,
-                    rispondi in modo professionale, sintetico e pragmatico.
-                    Il tuo ruolo è individuare il candidato ideale
-                    rispetto alle richieste dell'utente.
-                """,
-            }
-        ],
-    )
+    await cl.Message(content='Informazioni del sistema:', actions=actions).send()
 
 
-# GESTIONE DOMANDE UTENTE
+async def upload_files(elements):
+    saved = []
+    for element in elements:
+        name = os.path.basename(element.name or '')
+        path = getattr(element, 'path', None)
+        extension = os.path.splitext(name)[1].lower()
+        if not path or extension not in DocumentProcessor.SUPPORTED_EXTENSIONS:
+            await cl.Message(content=f'File non supportato: {name}').send()
+            continue
+        try:
+            destination = os.path.join(Config.DOCUMENTS_DIR, name)
+            if os.path.exists(destination):
+                if DocumentProcessor.get_file_hash(path) != DocumentProcessor.get_file_hash(destination):
+                    await cl.Message(content=f'File {name} già presente con contenuto diverso. Rinominalo prima di caricarlo.').send()
+                    continue
+            else:
+                shutil.copyfile(path, destination)
+            saved.append(name)
+        except Exception as error:
+            await cl.Message(content=f'Errore caricamento {name}: {error}').send()
+    if saved:
+        added, updated, removed = DocumentProcessor.process_documents(db)
+        tracked = db.get_tracked_files()
+        for name in dict.fromkeys(saved):
+            if name in tracked and tracked[name]['hash'] == DocumentProcessor.get_file_hash(os.path.join(Config.DOCUMENTS_DIR, name)):
+                await cl.Message(content=f'File {name} caricato e indicizzato.').send()
+            else:
+                await cl.Message(content=f'File {name} salvato ma non indicizzato. Controlla il terminale.').send()
+        await cl.Message(content=f'Sincronizzazione: {added} aggiunti, {updated} aggiornati, {removed} eliminati.').send()
+
+
 @cl.on_message
 async def handle_message(message: cl.Message):
-
     try:
-        print("DEBUG 1: domanda ricevuta", flush=True)
-
-        user_question = message.content
-
-        results = db.query(user_question)
-
-        print("DEBUG 2: ricerca ChromaDB completata", flush=True)
-
-        # Controlliamo se il database ha trovato risultati
-        if not results["documents"] or not results["documents"][0]:
-            await cl.Message(
-                content="Non ho trovato curriculum pertinenti alla tua richiesta."
-            ).send()
+        if message.elements:
+            await cl.Message(content='Caricamento e indicizzazione documenti...').send()
+            await upload_files(message.elements)
             return
 
-        filename = results["metadatas"][0][0]["source"]
-
-        context_lines = DocumentProcessor.read_first_lines(
-            os.path.join(Config.DOCUMENTS_DIR, filename), 10
-        )
-
-        print("DEBUG 3: curriculum letto", flush=True)
-
-        context = (
-            f"INFORMAZIONI INIZIALI DEL CURRICULUM:\n"
-            f"{chr(10).join(context_lines)}\n\n"
-            f"CONTENUTO PIU' SIGNIFICATIVO:\n"
-            f"{results['documents'][0][0]}\n\n"
-            f"NOME FILE: {filename}"
-        )
-
-        prompt = LLMHelper.create_prompt(context, user_question)
-
-        messages = cl.user_session.get("messages", [])
-        messages.append({"role": "user", "content": prompt})
-
-        response_message = cl.Message(content="")
-        await response_message.send()
-
-        print("DEBUG 4: avvio chiamata LLM", flush=True)
-
-        stream = LLMHelper.chat(messages)
-
-        for chunk in stream:
-            content = chunk.choices[0].delta.content
-
-            if content:
-                await response_message.stream_token(content)
-
-        print("DEBUG 5: streaming terminato", flush=True)
-
-        messages.append(
-            {"role": "assistant", "content": response_message.content}
-        )
-
-        await response_message.update()
-
-        cl.user_session.set("messages", messages)
-
-    except Exception as e:
-        error_message = f"An error occurred: {str(e)}"
-
-        await cl.Message(content=error_message).send()
-
-        print("ERRORE:", error_message, flush=True)
+        question = message.content.strip()
+        if not question:
+            return
+        if db.collection.count() == 0:
+            await cl.Message(content='Database vuoto. Carica un curriculum o usa Reindex Database.').send()
+            return
+        results = db.query(question)
+        if not results['documents'] or not results['documents'][0]:
+            await cl.Message(content='Non ho trovato curriculum pertinenti.').send()
+            return
+        filename = results['metadatas'][0][0]['source']
+        lines = DocumentProcessor.read_first_lines(os.path.join(Config.DOCUMENTS_DIR, filename), 200)
+        context = f"NOME FILE: {filename}\nCONTENUTO DEL CURRICULUM:\n" + '\n'.join(lines) + '\nFRAMMENTO RILEVANTE:\n' + results['documents'][0][0]
+        prompt = LLMHelper.create_prompt(context, question)
+        messages = [{'role': 'system', 'content': SYSTEM_PROMPT}, {'role': 'user', 'content': prompt}]
+        response = cl.Message(content='')
+        await response.send()
+        for chunk in LLMHelper.chat(messages):
+            if chunk.choices:
+                token = chunk.choices[0].delta.content
+                if token:
+                    await response.stream_token(token)
+        await response.update()
+    except Exception as error:
+        await cl.Message(content=f'Errore: {error}').send()
